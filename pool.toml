@@ -1,0 +1,7 @@
+# Pool limits: per-IP masters, global caps, idle timeout and queue limits.
+max_per_ip = 4
+max_connections = 32
+max_requests = 128
+idle_s = 600
+queue_s = 60
+max_waiting = 64

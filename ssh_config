@@ -1,0 +1,2 @@
+# Include the user's SSH config for keys and agent settings.
+Include ~/.ssh/config
