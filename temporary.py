@@ -7,16 +7,28 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from mcp.server.fastmcp import Context
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from common import TEMPORARY_SECONDS, TemporaryGrant, Target
+
+
+def approval_schema(schema: dict) -> None:
+    """Remove root metadata unsupported by some MCP clients."""
+    schema.pop("title", None)
+    schema.pop("description", None)
 
 
 class Approval(BaseModel):
     """Represent the user response to an authorization form."""
 
+    model_config = ConfigDict(json_schema_extra=approval_schema)
+
     # True when the user explicitly allows the temporary connection.
     allow: bool
+
+
+class ApprovalNotGranted(Exception):
+    """Explain why an MCP confirmation did not authorize an action."""
 
 
 async def confirm(ctx: Context, target: Target) -> bool:
@@ -62,9 +74,16 @@ async def ask_approval(ctx: Context, message: str) -> bool:
     # Prefer the client's MCP form when supported; fall back to macOS dialog otherwise.
     if cap is not None and (cap.form is not None or cap.url is None):
         async with asyncio.timeout(120):
-            result = await ctx.elicit(message, Approval)
+            result = await ctx.elicit(
+                message + "\nTo approve, select the allow field and submit the form.",
+                Approval,
+            )
         # Only an explicit "accept" with allow=True authorizes the action.
-        return result.action == "accept" and result.data.allow
+        if result.action != "accept":
+            raise ApprovalNotGranted(f"Confirmation form returned {result.action!r}")
+        if result.data is None or result.data.allow is not True:
+            raise ApprovalNotGranted("Confirmation was submitted without selecting allow")
+        return True
     if sys.platform != "darwin":
         raise ValueError("Authorization requires an MCP form-capable client or macOS confirmation dialog")
     # Pass the message as an argument rather than embedding it in AppleScript.

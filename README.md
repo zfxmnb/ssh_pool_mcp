@@ -8,7 +8,7 @@ Run remote commands over SSH from an AI agent, with connections reused across pr
 
 - Run your agent locally while working on a memory-constrained server over SSH.
 - Keep the agent and its local credentials on your machine while operating through an SSH account with appropriate permissions.
-- Run Claude Code in a container or VM and work on a host over SSH. The MCP server currently targets macOS. Linux containers and a bridge to a macOS MCP server are not provided and require separate integration.
+- Run Claude Code in a container or VM and work on a host over SSH. Container installation or a bridge to an MCP server on the host requires separate integration of transport, networking and SSH credentials.
 
 ```text
 Local agent → ssh_pool MCP → local connection pool → SSH → target host
@@ -18,11 +18,40 @@ The MCP client starts the server automatically. Installation does not require a 
 
 ## Requirements
 
-- macOS, Bash, Python 3.11+ with venv and pip, and `/usr/bin/ssh`. Installing dependencies requires network access.
+- macOS or Ubuntu on WSL 2, Bash, Python 3.11+ with venv and pip, and `/usr/bin/ssh`. Installing dependencies requires network access.
+- The server uses Unix locks, Unix sockets and OpenSSH connection multiplexing; Windows clients run it through WSL.
+- After confirmation, the installer creates or checks the virtual environment and installs runtime dependencies from `requirements.txt`. A `--dry-run` only previews changes.
 - Permission to start subprocesses and create Unix sockets, plus network access to a target running SSH and POSIX `sh`.
 - SSH keys or ssh-agent. Verify the host fingerprint through a trusted channel.
 
+### Windows and WSL
+
+Windows clients can launch the MCP server in Ubuntu on WSL 2. Install Python 3.11+, `python3-venv`, pip and the OpenSSH client in Ubuntu, for example with `sudo apt update && sudo apt install python3 python3-venv openssh-client`. Network access is needed for dependencies. Native Windows server execution remains unsupported.
+
+For a new setup, run `wsl --install -d Ubuntu` in Windows PowerShell and restart Windows if prompted. Run `wsl -d Ubuntu` to complete the distribution's first-user setup, then use `wsl --list --verbose` to confirm Ubuntu is installed and using WSL 2. Run the `apt` command above in Ubuntu and check `python3 --version`. Windows also needs Python 3.11+ on PATH for the installer; check `python --version` in PowerShell. Installing WSL may require Windows administrator privileges and virtualization support.
+
+Windows and Linux virtual environments cannot be shared. The Windows installer uses a separate environment in the WSL user's home and can use the Windows source checkout. For clients running inside WSL, use a separate Linux checkout and follow the Bash source installation steps below.
+
+SSH uses the MCP process's Linux user `~/.ssh/config`, `known_hosts`, keys and `SSH_AUTH_SOCK`. Windows keys and its SSH agent are not automatically available in WSL. Configure a key and agent securely inside WSL or arrange a trusted agent bridge, and verify host fingerprints through a trusted channel. Temporary authorization requires a client supporting MCP forms; the macOS dialog is unavailable on WSL.
+
+To reuse an existing key pair, securely copy its private key into the Linux user's `~/.ssh/`, set the directory to mode `700` and the private key to mode `600`, and configure `IdentityFile` in the WSL SSH config. Do not overwrite an existing key. Load passphrase-protected keys into the WSL ssh-agent because MCP uses non-interactive SSH. A suitable agent bridge can avoid copying the private key. Windows and WSL maintain separate `known_hosts` files.
+
 ## Quick start
+
+### Windows client (WSL)
+
+From the source directory in Windows PowerShell with Python 3.11+:
+
+```powershell
+python .\install_windows.py --project "D:\Code\your-project" --agents codex --dry-run
+python .\install_windows.py --project "D:\Code\your-project" --agents codex --yes
+```
+
+The default distribution is `Ubuntu`; use `--distro` for another installed distribution. The installer creates a WSL virtual environment and registers the Windows client for the project. Reload the client and call `list_targets` to verify. Source and project paths must be accessible to that distribution via `wslpath`; keep the source directory in place. The Windows installer supports project-local registration only.
+
+Replace `--project` with the existing project directory where the client will use MCP, and select the client with `--agents`: `codex`, `claude`, `cursor`, `gemini`, `copilot`, `opencode`, `antigravity`, or `all`. Preview requires a working WSL distribution but does not install dependencies or write registrations. Use `--wsl-user administrator` to install and run as a specific WSL user. Without it, the distribution's default Linux user is used; if that user changes, check the virtual environment and SSH configuration again.
+
+### macOS / client inside WSL
 
 From the source directory, run the interactive installer:
 
@@ -54,9 +83,11 @@ Use this target only for this session and do not save it.
 
 The agent can call `list_targets`, then `prepare_ssh` when there is no project inventory. After approval, the first command opens the connection. Temporary authorization lasts up to 30 minutes. If the agent does not select the tool automatically, ask it to use `ssh_pool` explicitly.
 
-For agent-assisted installation, see the [installation prompts](AGENT_INSTALL.md) and the [installation reference](docs/reference.md).
+For agent-assisted installation on macOS or with a client inside WSL, see the [installation prompts](AGENT_INSTALL.md) and [installation reference](docs/reference.md). The prompts do not currently cover the Windows client WSL bridge.
 
 ## Installation options
+
+The Bash commands in this section are for macOS or clients running inside WSL. Windows clients should use the PowerShell installer above.
 
 ### Standalone installation
 
@@ -111,6 +142,8 @@ Explicitly request a shared target to save it in `~/.ssh-pool/shared.toml`. Use 
 
 ### Configure from the command line
 
+These commands are for source or standalone installations on macOS or inside WSL. For Windows clients using the WSL installer, prefer `save_target` in chat; do not run these Linux commands with the Windows `.venv`.
+
 ```bash
 # Source installation, interactive
 .venv/bin/python cli.py config --project "/path/to/project"
@@ -142,7 +175,7 @@ IPv4 and IPv6 literals are supported. `cwd` is optional and must be an absolute 
 
 ### Initialize strict project mode
 
-The initialization wizard creates a project inventory, client registrations and agent instructions:
+For macOS or clients inside WSL, the initialization wizard creates a project inventory, client registrations and agent instructions. Do not use it to overwrite a Windows client's WSL bridge registration:
 
 ```bash
 .venv/bin/python init_project.py
@@ -155,7 +188,7 @@ The default project directory is `./targets/<ip>` and is created when needed. In
 
 ## First connection
 
-Verify the host fingerprint through a trusted channel, then test SSH from the source directory:
+Verify the host fingerprint through a trusted channel, then test SSH from the source directory in the environment running MCP. For a Windows client using WSL, use the same distribution and Linux user:
 
 ```bash
 /usr/bin/ssh -F ./ssh_config -p 2222 deploy@192.0.2.10 'id -un'
@@ -190,50 +223,43 @@ Remote permissions are determined by the SSH account. `cwd` does not restrict ac
 
 ## Tests
 
+Run in the macOS or WSL source installation environment:
+
 ```bash
-python3 -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -v
 
 # Optional local SSH loopback test
-python3 -m pip install asyncssh==2.24.2
-python3 tests/loopback.py
+.venv/bin/python -m pip install asyncssh==2.24.2
+.venv/bin/python tests/loopback.py
 ```
 
 Loopback tests use temporary keys and local OpenSSH. Test your actual target's network and authentication separately.
 
 ## Set up SSH public key authentication
 
-Replace `192.0.2.10`, `deploy` and `2222` with the target IP, user and port.
+Run these commands as the macOS or WSL user running MCP. Replace `192.0.2.10`, `deploy` and `2222` with the target IP, user and port. Installing the public key requires an existing way to log in to the target account.
 
-**1. Generate a key and load it into ssh-agent**
+**1. Generate a key**
 
 ```bash
-mkdir -p ~/.ssh && chmod 700 ~/.ssh
-ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ssh_pool
-ssh-add ~/.ssh/id_ed25519_ssh_pool
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 ```
 
-Use a passphrase. If the key already exists, choose another name to avoid overwriting it. Keep the private key on your machine and do not commit or share it.
+If the key already exists, reuse its public key rather than overwriting it. Keep the private key on your machine; do not commit or share it. A passphrase is recommended; load a passphrase-protected key into an `ssh-agent` available to MCP for non-interactive login.
 
 **2. Install the public key**
 
-Obtain the server's host fingerprint through a trusted channel and verify it on the first connection. Append the public key using an existing login method. This may require the server account password.
+Obtain the server's host fingerprint through a trusted channel and verify it when prompted. Install the public key using an existing login method; this may require the target account password:
 
 ```bash
-ssh -o StrictHostKeyChecking=ask -p 2222 deploy@192.0.2.10 'id -un'
-cat ~/.ssh/id_ed25519_ssh_pool.pub | ssh -o StrictHostKeyChecking=yes -p 2222 deploy@192.0.2.10 \
-  'umask 077; mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 2222 deploy@192.0.2.10
 ```
 
 If you cannot log in, ask the administrator to add the `.pub` file contents to the target account's `~/.ssh/authorized_keys`.
 
-**3. Configure and verify**
+If `ssh-copy-id` is unavailable, install `openssh-client` on Ubuntu, or install `openssh` with Homebrew on macOS and ensure its commands are on PATH.
 
-Add this entry to `~/.ssh/config`, using the target IP configured in MCP:
-
-```sshconfig
-Host 192.0.2.10
-    IdentityFile ~/.ssh/id_ed25519_ssh_pool
-```
+**3. Verify**
 
 From the source directory, verify that authentication succeeds without prompts:
 
@@ -242,4 +268,4 @@ From the source directory, verify that authentication succeeds without prompts:
   -p 2222 deploy@192.0.2.10 'id -un'
 ```
 
-If `ssh-add` cannot connect to an agent, start or enable `ssh-agent`. Ensure the MCP client and connection pool can access the agent containing the key. The target still needs MCP configuration or temporary authorization.
+For a passphrase-protected key, start or connect to `ssh-agent` in the MCP environment and run `ssh-add ~/.ssh/id_ed25519`; the MCP client and pool must be able to access that agent. If you use a custom key filename, configure its `IdentityFile` for the target in `~/.ssh/config`. The target still needs MCP configuration or temporary authorization.

@@ -13,6 +13,9 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+if __name__ == "__main__" and sys.platform == "win32":
+    sys.exit("Windows native installation is not supported. This project requires macOS and Unix-specific SSH features; see README.md.")
+
 from agents import CLIENTS, ROOT, detected, parse_agents, read, registration
 from init_project import apply_changes, project_dir
 
@@ -391,6 +394,8 @@ def prepare(runtime: Path) -> None:
                 raise ValueError(f"Installed version differs from source; inspect first: {runtime / name}")
         if not python.is_file() or (runtime / ".venv").is_symlink():
             raise ValueError(f"Existing installation lacks a valid virtual environment: {runtime}")
+        # Repair missing dependencies and verify the server before registration.
+        prepare_environment(runtime)
         return
 
     runtime.mkdir(mode=0o700, parents=True)

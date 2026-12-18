@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Capture at top level: in some Bash versions a function run from stdin reports
+# "bash" as its source even though there is no script file.
+installer_source=${BASH_SOURCE[0]:-}
+
 install_ssh_pool() {
-    local source_file=${BASH_SOURCE[0]:-}
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo 'Windows native installation is not supported. This project requires macOS; see README.md.' >&2
+            return 1
+            ;;
+    esac
+    local source_file=$installer_source
     local python=${PYTHON:-python3}
     "$python" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
         echo 'Python 3.11+ is required. Set PYTHON to select the interpreter.' >&2

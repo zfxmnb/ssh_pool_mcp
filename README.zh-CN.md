@@ -6,7 +6,7 @@
 
 - **管理小内存服务器**。Agent 在本机运行，通过 SSH 查看日志、执行测试或部署命令，减少服务器运行 Agent 所需的内存开销。
 - **减少服务器上的 Agent 凭据暴露面**。Agent 和本地配置留在本机，命令通过指定 SSH 账号执行。应为账号配置适当权限并审查执行的命令。
-- **隔离环境工作流**。在 Docker 或虚拟机中运行 Claude Code，再通过 SSH 操作工作主机。当前服务端以 macOS 为运行环境，尚未提供 Linux 容器内安装或容器到 macOS MCP 的桥接方案。使用此场景需要自行解决客户端到服务端的通道、网络与 SSH 凭据配置。
+- **隔离环境工作流**。在 Docker 或虚拟机中运行 Claude Code，再通过 SSH 操作工作主机。Linux 容器安装或容器到宿主机 MCP 的桥接不由安装器提供，需要自行配置通道、网络与 SSH 凭据。
 
 ## 工作方式
 
@@ -18,11 +18,40 @@
 
 ## 前置条件
 
-- macOS、Bash、Python 3.11+（含 venv 和 pip）以及 `/usr/bin/ssh`。首次安装需要下载 Python 依赖。
+- macOS 或 WSL 2 中的 Ubuntu、Bash、Python 3.11+（含 venv 和 pip）以及 `/usr/bin/ssh`。首次安装需要下载 Python 依赖。
+- 服务依赖 Unix 文件锁、Unix 套接字和 OpenSSH 连接复用；Windows 客户端通过 WSL 启动服务。
+- 安装器在确认安装后创建或检查虚拟环境，并从 `requirements.txt` 安装运行依赖；`--dry-run` 只预览，不安装依赖。
 - MCP 运行环境允许创建子进程和 Unix 套接字，并能访问目标主机。远端需要 SSH 和 POSIX `sh`。
 - 使用密钥或 ssh-agent 登录，通过可信渠道核对主机指纹。
 
+### Windows 与 WSL
+
+Windows 客户端可通过 WSL 2 中的 Ubuntu 启动 MCP。Ubuntu 中需要 Python 3.11+、`python3-venv`、pip、OpenSSH 客户端和网络访问。首次配置可执行 `sudo apt update && sudo apt install python3 python3-venv openssh-client`。服务仍在 WSL 内运行，Windows 原生服务不受支持。
+
+首次准备环境：在 Windows PowerShell 中运行 `wsl --install -d Ubuntu`，按提示重启 Windows（如有要求），然后用 `wsl -d Ubuntu` 完成发行版的首次用户设置。用 `wsl --list --verbose` 确认 Ubuntu 已安装并使用 WSL 2。在 Ubuntu 终端中运行上述 `apt` 命令，并用 `python3 --version` 确认版本。Windows 端也需要安装 Python 3.11+；在 PowerShell 中用 `python --version` 检查，若 `python` 不可用，请安装 Python 并确保其在 PATH 中。安装 WSL 可能需要 Windows 管理员权限和虚拟化支持。
+
+Windows 和 Linux 虚拟环境不能共用。Windows 安装器使用 WSL 用户目录中的独立环境，可以与 Windows 客户端共用此源码目录。若客户端本身也在 WSL 内运行，则按下方 macOS/Bash 源码安装方式使用单独的 Linux 源码目录。
+
+SSH 使用运行 MCP 的 Linux 用户的 `~/.ssh/config`、`known_hosts` 和密钥或 `SSH_AUTH_SOCK`。Windows SSH agent 和密钥不会自动出现在 WSL 中；可在 WSL 内安全地配置密钥和 agent，或自行配置经过验证的 agent 桥接。通过可信渠道核对目标主机指纹，确保 MCP 进程能访问相应 agent。临时授权需要支持 MCP 表单的客户端；macOS 对话框在 WSL 不可用。
+
+如需复用已有密钥对，可将私钥安全复制到该 Linux 用户的 `~/.ssh/`，限制目录权限为 `700`、私钥权限为 `600`，并在 WSL 的 SSH 配置中指定 `IdentityFile`；不要覆盖已有密钥。私钥有口令时，应使用 WSL 的 ssh-agent 解锁，因为 MCP 使用非交互式 SSH。也可通过合适的 agent 桥接避免复制私钥。Windows 与 WSL 的 `known_hosts` 各自独立。
+
 ## 快速开始
+
+### Windows 客户端（WSL）
+
+在 Windows PowerShell 的源码目录中执行（Python 3.11+）：
+
+```powershell
+python .\install_windows.py --project "D:\Code\你的项目" --agents codex --dry-run
+python .\install_windows.py --project "D:\Code\你的项目" --agents codex --yes
+```
+
+默认使用 `Ubuntu` 发行版，可通过 `--distro` 指定其他已安装发行版。安装器将依赖安装到 WSL 用户目录，注册项目级 Windows 客户端配置；重新加载客户端后调用 `list_targets` 验证。源码和项目需要能通过 `wslpath` 从该发行版访问；保持源码目录原位。当前 Windows 安装器只支持项目级注册。
+
+将 `--project` 替换为**实际要使用 MCP 的现有项目目录**，将 `--agents codex` 改为所用客户端。可选值为 `codex`、`claude`、`cursor`、`gemini`、`copilot`、`opencode`、`antigravity` 或 `all`。预览也需要 WSL 已安装且可启动，但不会安装依赖或写入注册配置。使用 `--wsl-user administrator` 可指定安装和运行 MCP 的 WSL 用户；不指定时使用发行版默认用户，如变更默认用户，需重新核对虚拟环境和 SSH 配置。
+
+### macOS / WSL 内客户端
 
 在下载的源码目录执行，交互选择范围和客户端。
 
@@ -54,9 +83,11 @@ bash install.sh --source --scope local --project "/path/to/project" --agents cod
 
 Agent 可先调用 `list_targets`，项目没有清单时调用 `prepare_ssh` 申请授权。确认后首次执行命令才建立 SSH 连接。临时授权最长 30 分钟。若未自动调用，可明确要求使用 `ssh_pool`。
 
-让 Agent 协助安装时，可使用 [Agent 安装提示词](AGENT_INSTALL.md)。
+macOS 或 WSL 内客户端让 Agent 协助安装时，可使用 [Agent 安装提示词](AGENT_INSTALL.md)；该文件目前不适用于 Windows 客户端的 WSL 桥接安装。
 
 ## 安装选项
+
+本节 Bash 命令适用于 macOS 或直接运行在 WSL 内的客户端；Windows 原生客户端请使用上面的 PowerShell 安装器。
 
 ### 独立安装
 
@@ -111,6 +142,8 @@ Agent 使用 `save_target` 发起确认，确认后写入 `.ssh-pool/targets.tom
 
 ### 通过命令配置
 
+以下命令适用于 macOS 或 WSL 内的源码/独立安装。Windows 客户端的 WSL 安装可优先在聊天中使用 `save_target`；不要用 Windows `.venv` 执行这些 Linux 命令。
+
 ```bash
 # 源码安装，交互填写
 .venv/bin/python cli.py config --project "/path/to/project"
@@ -142,7 +175,7 @@ cwd = "/srv/app"
 
 ### 初始化严格项目模式
 
-需要同时创建项目清单、客户端注册和 Agent 项目指引时，可使用初始化向导。
+需要同时创建项目清单、客户端注册和 Agent 项目指引时，macOS 或 WSL 内客户端可使用初始化向导。不要用此向导覆盖 Windows 客户端的 WSL 桥接注册。
 
 ```bash
 .venv/bin/python init_project.py
@@ -155,7 +188,7 @@ cwd = "/srv/app"
 
 ## 首次连接和使用
 
-通过可信渠道核对主机指纹后，在源码目录验证 SSH 登录。
+通过可信渠道核对主机指纹后，在运行 MCP 的环境中进入源码目录验证 SSH 登录。Windows 客户端的 WSL 安装需在同一发行版、同一 Linux 用户下执行这些命令。
 
 ```bash
 /usr/bin/ssh -F ./ssh_config -p 2222 deploy@192.0.2.10 'id -un'
@@ -190,56 +223,49 @@ SSH 账号权限决定远端可执行的操作，`cwd` 不限制可访问路径�
 
 ## 测试
 
+在 macOS 或 WSL 的源码安装环境中执行：
+
 ```bash
-python3 -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -v
 
 # 可选的本机 SSH 回环测试
-python3 -m pip install asyncssh==2.24.2
-python3 tests/loopback.py
+.venv/bin/python -m pip install asyncssh==2.24.2
+.venv/bin/python tests/loopback.py
 ```
 
 回环测试使用临时密钥和本机 OpenSSH，实际主机的网络与认证仍需单独验证。
 
 ## 配置 SSH 公钥认证
 
-以下示例将 `192.0.2.10`、`deploy` 和 `2222` 替换成目标 IP、用户和端口。
+在运行 MCP 的 macOS 或 WSL 用户环境中执行。将 `192.0.2.10`、`deploy` 和 `2222` 替换成目标 IP、用户和端口；首次安装公钥需要目标账号已有可用的登录方式。
 
-**1. 生成密钥并加载到 ssh-agent**
+**1. 生成密钥**
 
 ```bash
-mkdir -p ~/.ssh && chmod 700 ~/.ssh
-ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ssh_pool
-ssh-add ~/.ssh/id_ed25519_ssh_pool
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 ```
 
-建议设置私钥口令。若密钥文件已存在，请选择其他名称，避免覆盖。私钥留在本机，勿提交或发送给他人。
+若已有该密钥，可直接使用现有公钥，不要覆盖。私钥留在本机，勿提交或发送给他人。建议设置私钥口令；为让 MCP 非交互登录，需将加密私钥加载到 MCP 能访问的 `ssh-agent`。
 
 **2. 安装公钥**
 
-先从可信渠道获取服务器主机指纹，首次连接时核对并接受。然后使用已有登录方式追加公钥，可能需要输入服务器密码。
+先通过可信渠道核对目标主机指纹。运行下面的命令安装公钥，按提示确认指纹并使用目标账号现有的登录方式（可能需要输入密码）：
 
 ```bash
-ssh -o StrictHostKeyChecking=ask -p 2222 deploy@192.0.2.10 'id -un'
-cat ~/.ssh/id_ed25519_ssh_pool.pub | ssh -o StrictHostKeyChecking=yes -p 2222 deploy@192.0.2.10 \
-  'umask 077; mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 2222 deploy@192.0.2.10
 ```
 
 如果无法登录，请管理员将 `.pub` 公钥内容加入目标账号的 `~/.ssh/authorized_keys`。
 
-**3. 配置并验证**
+若系统缺少 `ssh-copy-id`，Ubuntu 可安装 `openssh-client`；macOS 可通过 Homebrew 安装 `openssh` 并确保其命令在 PATH 中。
 
-将以下内容加入本机 `~/.ssh/config`，`Host` 填写 MCP 目标 IP。
+**3. 验证**
 
-```sshconfig
-Host 192.0.2.10
-    IdentityFile ~/.ssh/id_ed25519_ssh_pool
-```
-
-在源码目录验证，输出用户名即表示无交互认证成功。
+在源码目录验证，输出用户名即表示非交互认证成功：
 
 ```bash
 /usr/bin/ssh -F ./ssh_config -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -p 2222 deploy@192.0.2.10 'id -un'
 ```
 
-若 `ssh-add` 无法连接代理，请先启动或启用 `ssh-agent`。确保 MCP 客户端和连接池能访问加载了密钥的代理。目标仍需在 MCP 中配置或临时授权。
+若私钥有口令，先在运行 MCP 的环境中启动或连接 `ssh-agent`，再执行 `ssh-add ~/.ssh/id_ed25519`，确保 MCP 和连接池能访问该 agent。若使用自定义密钥文件名，请在 `~/.ssh/config` 中为目标配置对应的 `IdentityFile`。目标仍需在 MCP 中配置或临时授权。

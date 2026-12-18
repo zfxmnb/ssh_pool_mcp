@@ -26,11 +26,19 @@ events: list[str] = []
 
 
 class TestServer(asyncssh.SSHServer):
-    """Accept any username so tests exercise connection reuse, not authentication."""
+    """Authenticate using the ephemeral client key for this test run."""
+
+    client_key: asyncssh.SSHKey
 
     def begin_auth(self, username: str) -> bool:
-        """Return False to allow authentication without credentials."""
-        return False
+        """Require authentication for every connection."""
+        return True
+
+    def public_key_auth_supported(self) -> bool:
+        return True
+
+    def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
+        return key == self.client_key
 
 
 async def respond(process: asyncssh.SSHServerProcess[str]) -> None:
@@ -469,8 +477,12 @@ async def check(root: Path, port: int, runtime: Path) -> None:
 async def main() -> None:
     """Set up a temporary runtime, fake SSH server and run all loopback scenarios."""
     key = asyncssh.generate_private_key("ssh-ed25519")
+    client_key = asyncssh.generate_private_key("ssh-ed25519")
+    TestServer.client_key = client_key.convert_to_public()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        (root / "client_key").write_bytes(client_key.export_private_key())
+        (root / "client_key").chmod(0o600)
         (root / "home").mkdir()
         os.environ["HOME"] = str(root / "home")
         for path in SOURCE.glob("*.py"):
@@ -503,7 +515,7 @@ async def main() -> None:
             )
             (root / "ssh_config").write_text(
                 f'UserKnownHostsFile "{root}/known_hosts"\nGlobalKnownHostsFile /dev/null\n'
-                "IdentityAgent none\nIdentityFile none\n"
+                f'IdentityAgent none\nIdentityFile "{root}/client_key"\nIdentitiesOnly yes\n'
             )
             try:
                 await check(root, port, runtime)

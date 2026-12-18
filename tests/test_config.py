@@ -1,6 +1,7 @@
 """CLI configuration tests for interactive input, flags and launcher binding."""
 
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -122,7 +123,10 @@ class ConfigTests(unittest.TestCase):
             runtime, changes = plan(base, local, ["codex"])
             python = runtime / ".venv/bin/python"
             python.parent.mkdir(parents=True)
-            python.symlink_to(sys.executable)
+            # Preserve the interpreter's virtual environment when the launcher
+            # executes it; a symlink to the binary alone loses pyvenv.cfg.
+            python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            python.chmod(0o700)
             for name in ("agents.py", "common.py"):
                 shutil.copyfile(ROOT / name, runtime / name)
             apply_changes(changes, None, executable=launcher)

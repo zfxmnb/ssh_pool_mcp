@@ -2,12 +2,16 @@
 
 import argparse
 import asyncio
+import sys
+
+if __name__ == "__main__" and sys.platform == "win32":
+    sys.exit("Windows native execution is not supported. This project requires macOS and Unix-specific SSH features; see README.md.")
+
 import fcntl
 import json
 import logging
 import secrets
 import subprocess
-import sys
 import threading
 import uuid
 from pathlib import Path
@@ -32,7 +36,7 @@ from common import (
     Target,
     has_inventory,
 )
-from temporary import TemporarySessions, ask_approval, confirm
+from temporary import ApprovalNotGranted, TemporarySessions, ask_approval, confirm
 
 # Tool instructions guide the model on when each tool is appropriate.
 mcp = FastMCP(
@@ -209,6 +213,8 @@ async def save_target(
     try:
         try:
             approved = await ask_approval(ctx, message)
+        except ApprovalNotGranted as exc:
+            return {"status": "cancelled", "message": f"{exc}; not saved; stop"}
         except TimeoutError:
             # Confirmation timeout counts as a decline.
             approved = False
@@ -294,6 +300,8 @@ async def prepare_ssh(
     try:
         try:
             approved = await confirm(ctx, target)
+        except ApprovalNotGranted as exc:
+            return {"status": "cancelled", "message": f"{exc}; not authorized; stop"}
         except TimeoutError:
             return {"status": "cancelled", "message": "Confirmation timed out; not authorized; stop"}
         if not approved:
