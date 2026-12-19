@@ -32,7 +32,9 @@ For a new setup, run `wsl --install -d Ubuntu` in Windows PowerShell and restart
 
 Windows and Linux virtual environments cannot be shared. The Windows installer uses a separate environment in the WSL user's home and can use the Windows source checkout. For clients running inside WSL, use a separate Linux checkout and follow the Bash source installation steps below.
 
-SSH uses the MCP process's Linux user `~/.ssh/config`, `known_hosts`, keys and `SSH_AUTH_SOCK`. Windows keys and its SSH agent are not automatically available in WSL. Configure a key and agent securely inside WSL or arrange a trusted agent bridge, and verify host fingerprints through a trusted channel. Temporary authorization requires a client supporting MCP forms; the macOS dialog is unavailable on WSL.
+SSH uses the MCP process's Linux user `~/.ssh/config`, `known_hosts`, keys and `SSH_AUTH_SOCK`. Windows keys and its SSH agent are not automatically available in WSL. Configure a key and agent securely inside WSL or arrange a trusted agent bridge, and verify host fingerprints through a trusted channel. The default temporary authorization method requires a client supporting MCP forms; the macOS dialog is unavailable on WSL.
+
+For Antigravity, the Windows installer adds `--approval windows` to use a Windows desktop confirmation dialog for temporary access and saving targets. Only an explicit Yes grants authorization. Other clients use MCP forms by default. This requires an interactive Windows desktop and Windows PowerShell accessible from WSL; failure to show the dialog does not grant authorization. For an existing Antigravity registration, append `--approval` and `windows` to the server arguments and reload the client.
 
 To reuse an existing key pair, securely copy its private key into the Linux user's `~/.ssh/`, set the directory to mode `700` and the private key to mode `600`, and configure `IdentityFile` in the WSL SSH config. Do not overwrite an existing key. Load passphrase-protected keys into the WSL ssh-agent because MCP uses non-interactive SSH. A suitable agent bridge can avoid copying the private key. Windows and WSL maintain separate `known_hosts` files.
 
@@ -129,6 +131,16 @@ For a manual Codex registration, set `tool_timeout_sec = 480` and `env_vars = ["
 
 ## Configure SSH targets
 
+SSH targets have three distinct forms. The scope used to install MCP is independent of the target's scope:
+
+| Type | Meaning and purpose | How to use |
+| --- | --- | --- |
+| Project | Persisted in the current project's `.ssh-pool/targets.toml` for later sessions in that project. | Default `scope="project"`; use `save_target` only when explicitly asked to persist it. |
+| Shared | Persisted in the MCP user's `~/.ssh-pool/shared.toml` for use across that user's projects. In WSL this is the Linux user's home. | Use `scope="global"` explicitly to save, list, and execute against a shared target. |
+| Temporary | An authorization for a specific target without writing it to an inventory, intended for the current session. | When the project has no inventory and is not in strict project mode, authorize the target and use the returned temporary `session_id`. It lasts up to 30 minutes and can be revoked earlier on close or disconnect. |
+
+Project and shared inventories never fall back to one another; ask the user when the target or scope is ambiguous. Strict `--project` mode permits only project targets and does not offer shared scope or temporary authorization. Saving or authorizing a target does not immediately connect over SSH.
+
 ### Save a target in chat
 
 ```text
@@ -208,12 +220,18 @@ Check disk space on shared target 192.0.2.11 using global scope.
 | --- | --- |
 | `list_targets` | List targets and obtain a session ID |
 | `prepare_ssh` | Request temporary authorization when the project has no inventory |
+| `request_local_approval` | Start a desktop confirmation after the user explicitly asks to confirm again |
+| `check_local_approval` | Check desktop confirmation status and consume an approved temporary session |
 | `save_target` | Save a project or shared target after confirmation |
 | `open_session` | Create an independent session |
 | `ssh_exec` | Run a command on a target |
 | `session_status`, `close_session` | Inspect or release session connections |
 
 Commands run in separate remote shells. Put steps that need shared variables in one command. Local file tools continue to operate locally. Check `status`, `exit_code` and truncation flags. After a timeout or disconnect, verify remote state before retrying.
+
+If an MCP confirmation form is canceled or unavailable, the agent must stop. Only after the user explicitly requests a new confirmation may it call `request_local_approval` to display a Windows/WSL or macOS desktop dialog, then check the result using `check_local_approval`. The dialog itself does not connect to SSH; temporary authorization is created only after explicit approval and a successful check within two minutes. Denial, cancellation, timeout, or an unavailable dialog never grants access and must not trigger an automatic retry. Requests are bound to the originating MCP connection, client, and client-provided thread ID; if no thread ID is supplied, separate chats on the same MCP connection cannot be additionally distinguished. The dialog requires an interactive desktop; no headless terminal confirmation is provided.
+
+For exceptional cases, add `--allow-direct-authorization` to the MCP server's startup arguments and restart the client to expose `authorize_ssh_direct`. It creates a temporary session for the specified target without displaying a confirmation dialog; it does not save the target or immediately connect, and existing session scope and expiry rules apply. **When enabled, the client can invoke this tool directly and the server cannot verify that the request came from the user.** It is disabled by default and unavailable in strict `--project` mode. Enable it only for trusted clients and environments, and remove the argument and restart when it is no longer needed. A cancellation or denial does not automatically invoke it.
 
 ## Connection pool and security
 

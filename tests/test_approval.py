@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from mcp.server.elicitation import elicit_with_validation
 from mcp.types import ElicitResult
@@ -47,3 +47,30 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action, allow=allow):
                 with self.assertRaisesRegex(ApprovalNotGranted, reason):
                     await ask_approval(self.context(action, allow), "Approve host?")
+
+    async def test_windows_mode_requires_explicit_yes_without_elicitation(self):
+        ctx = self.context("accept", True)
+        with patch.dict("os.environ", {"SSH_POOL_APPROVAL": "windows"}), \
+             patch("temporary.windows_approval", new=AsyncMock(return_value=False)) as dialog:
+            self.assertFalse(await ask_approval(ctx, "Approve host?"))
+            dialog.assert_awaited_once_with("Approve host?")
+            ctx.elicit.assert_not_awaited()
+
+    async def test_windows_dialog_accepts_only_yes(self):
+        from temporary import windows_approval
+        for response, expected in ((b"Yes\r\n", True), (b"No\r\n", False), (b"", False)):
+            proc = SimpleNamespace(communicate=AsyncMock(return_value=(response, b"")), returncode=0)
+            with self.subTest(response=response), patch("temporary.shutil.which", return_value="powershell.exe"), \
+                 patch("temporary.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
+                self.assertEqual(await windows_approval("Host 'example'"), expected)
+
+    async def test_macos_dialog_accept_cancel_and_timeout(self):
+        from temporary import macos_approval
+        for response, expected in ((b"Allow\n", True), (b"Cancel\n", False)):
+            proc = SimpleNamespace(communicate=AsyncMock(return_value=(response, b"")), returncode=0)
+            with self.subTest(response=response), patch("temporary.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
+                self.assertEqual(await macos_approval("Host example"), expected)
+        proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"Expired\n", b"")), returncode=0)
+        with patch("temporary.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)):
+            with self.assertRaises(TimeoutError):
+                await macos_approval("Host example")

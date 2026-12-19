@@ -10,11 +10,14 @@ if __name__ == "__main__" and sys.platform == "win32":
 import fcntl
 import json
 import logging
+import os
 import secrets
 import subprocess
 import threading
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 from mcp.server.fastmcp import Context, FastMCP
 
@@ -35,13 +38,27 @@ from common import (
     TemporaryGrant,
     Target,
     has_inventory,
+    inventory_stamp,
 )
-from temporary import ApprovalNotGranted, TemporarySessions, ask_approval, confirm
+from temporary import ApprovalNotGranted, TemporarySessions, ask_approval, confirm, desktop_approval
 
 # Tool instructions guide the model on when each tool is appropriate.
 mcp = FastMCP(
     "ssh_pool",
-    instructions="Use when the user explicitly requests remote work over SSH. Call list_targets first; use prepare_ssh for temporary authorization if unconfigured. Call save_target only when explicitly asked to persist a target, using project scope by default and global only when requested. Do not connect when merely discussing SSH.",
+    instructions=(
+        "Use only when the user explicitly requests remote work over SSH; do not connect merely when discussing SSH. "
+        "Targets have three distinct kinds: project targets are persistent in the current project's "
+        ".ssh-pool/targets.toml and are the default; shared targets are persistent in the MCP user's "
+        "~/.ssh-pool/shared.toml and can be reused across projects only when explicitly selected with scope=global; "
+        "temporary targets are not saved, require an authorized temporary session, and expire after 30 minutes "
+        "or earlier when closed or disconnected. Temporary authorization is available only when the project "
+        "has no inventory and the server is not in strict --project mode. "
+        "Call list_targets first. Project and shared inventories do not fall back to each other: use the same "
+        "explicit scope for list_targets and ssh_exec. For a temporary target use the returned temporary "
+        "session_id and project scope. Call save_target only when the user explicitly asks to persist a target; "
+        "default to project scope and use global only when explicitly requested. Installation scope is separate "
+        "from target scope. Confirm with the user when the desired target or scope is ambiguous."
+    ),
 )
 # Resolved project root this server instance operates on; set in __main__.
 project: Path
@@ -49,6 +66,27 @@ project: Path
 temporary = TemporarySessions()
 # True when started with --project (strict mode, no temporary fallback).
 project_only = False
+# Direct authorization is opt-in at process startup and never enabled by a tool call.
+direct_authorization_enabled = False
+
+# Pending desktop confirmations live only in this MCP process and expire quickly.
+LOCAL_APPROVAL_SECONDS = 120
+
+
+@dataclass
+class LocalApproval:
+    owner: object
+    client: str
+    thread: str | None
+    target: Target
+    project: Path
+    stamp: tuple[tuple[int, int, int, int] | None, ...]
+    expires: float
+    status: str = "pending"
+    task: asyncio.Task[None] | None = None
+
+
+local_approvals: dict[str, LocalApproval] = {}
 
 
 def client_id(ctx: Context) -> str:
@@ -150,6 +188,7 @@ async def save_target(
 ) -> dict[str, object]:
     """Call only when the user explicitly requests a persistent SSH target. Requires confirmation; saves parameters without connecting.
     To save a temporary target, pass only the session_id from prepare_ssh. For a new target pass ip and optional user, port and cwd; defaults are root, 22 and ~/.
+    Project scope saves to the current project's .ssh-pool/targets.toml; global scope saves to the MCP user's ~/.ssh-pool/shared.toml for use across projects.
     Use project scope by default, and global only on explicit request. Pass the returned scope and session_id to ssh_exec. Stop if declined.
 
     Args:
@@ -159,7 +198,7 @@ async def save_target(
         port: Optional SSH port; defaults to 22.
         cwd: Optional remote directory; defaults to ~/.
         session_id: Temporary session ID to convert into a persistent target.
-        scope: Inventory scope ("project" by default or "global").
+        scope: Persistent inventory: current project (default) or MCP user's shared global inventory.
 
     Returns:
         Status dictionary with saved/unchanged/cancelled status, scope, path,
@@ -268,9 +307,11 @@ async def prepare_ssh(
     port: int = 22,
     cwd: str = "~/",
 ) -> dict[str, object]:
-    """Call before working on an explicitly requested SSH host when the project is uninitialized.
+    """Request a non-persistent, temporary SSH authorization when the project has no inventory.
     Use only the requested host and ask for a missing IP. After approval, pass the returned temporary session_id to ssh_exec.
-    Only authorizes; does not execute commands. Do not pass credentials. Stop if declined or canceled; do not bypass or retry.
+    The authorization expires after 30 minutes or earlier on close/disconnect; it is not a saved project or shared target.
+    Unavailable in strict --project mode or when a project inventory exists. Only authorizes; does not execute commands.
+    Do not pass credentials. Stop if declined or canceled; do not bypass or retry.
 
     Args:
         ctx: MCP tool context.
@@ -324,6 +365,131 @@ async def prepare_ssh(
         }
     finally:
         temporary.prompting = False
+
+
+async def authorize_ssh_direct(
+    ctx: Context, ip: str, user: str = "root", port: int = 22, cwd: str = "~/"
+) -> dict[str, object]:
+    """Authorize an explicitly requested temporary SSH target without a confirmation dialog.
+
+    Available only if the server was started with --allow-direct-authorization.
+    Use only when the user explicitly requests direct authorization of this exact
+    target. Do not automatically use it after cancellation or rejection. This
+    grants command execution without another user confirmation; it does not
+    connect, execute a command, or persist the target.
+    """
+    if not direct_authorization_enabled:
+        raise ValueError("Direct authorization is disabled")
+    if project_only or await project_configured():
+        raise ValueError("Project inventory found; call list_targets")
+    if temporary.prompting:
+        raise ValueError("Another confirmation is pending")
+    target = Target(ip=ip, user=user, port=port, cwd=cwd)
+    grant = TemporaryGrant(
+        project=str(project), client_id=client_id(ctx), session_id="tmp:" + uuid.uuid4().hex,
+        target=target, token=secrets.token_hex(32),
+    )
+    await temporary.start(grant, thread_id(ctx), open_pool)
+    return {"status": "ready", "target": target.model_dump(), "session_id": grant.session_id,
+            "expires_in_s": TEMPORARY_SECONDS, "confirmation": "none",
+            "next_tool": "ssh_exec"}
+
+
+async def request_local_approval(
+    ctx: Context, ip: str, user: str = "root", port: int = 22, cwd: str = "~/"
+) -> dict[str, object]:
+    """Start a desktop confirmation only after the user asks to confirm again.
+
+    Use after a cancelled or unavailable MCP form. Never call automatically
+    after a user declines. This does not grant authorization or connect to SSH;
+    call check_local_approval with the returned ID to obtain the result.
+    """
+    if project_only or await project_configured():
+        raise ValueError("Project inventory found; call list_targets")
+    target = Target(ip=ip, user=user, port=port, cwd=cwd)
+    if temporary.prompting:
+        raise ValueError("Another confirmation is pending")
+    stamp = await asyncio.to_thread(inventory_stamp, project)
+    if await project_configured():
+        raise ValueError("Project inventory changed; call list_targets")
+    if temporary.prompting:
+        raise ValueError("Another confirmation is pending")
+    now = monotonic()
+    for key, old in list(local_approvals.items()):
+        if old.expires + 300 < now and old.status != "pending":
+            del local_approvals[key]
+    if len(local_approvals) >= 32:
+        raise ValueError("Too many confirmation requests; try again later")
+    request_id = uuid.uuid4().hex
+    owner = LocalApproval(ctx.session, client_id(ctx), thread_id(ctx), target, project,
+                          stamp, now + LOCAL_APPROVAL_SECONDS)
+    local_approvals[request_id] = owner
+    message = (
+        "Allow this session to execute SSH commands?\n"
+        f"Request: {request_id}\nProject: {json.dumps(str(project), ensure_ascii=False)}\n"
+        f"Client: {json.dumps(owner.client, ensure_ascii=False)}\n"
+        f"Thread: {json.dumps(owner.thread, ensure_ascii=False)}\n"
+        f"IP: {target.ip}\nUser: {target.user}\nPort: {target.port}\n"
+        f"Initial directory: {json.dumps(target.cwd, ensure_ascii=False)}\n"
+        f"Temporary authorization: {TEMPORARY_SECONDS // 60} minutes. No target will be saved."
+    )
+    temporary.prompting = True
+
+    async def ask_desktop() -> None:
+        try:
+            approved = await asyncio.wait_for(desktop_approval(message), LOCAL_APPROVAL_SECONDS)
+            if owner.status == "pending":
+                owner.status = "approved" if approved and monotonic() < owner.expires else (
+                    "expired" if monotonic() >= owner.expires else "denied"
+                )
+        except TimeoutError:
+            owner.status = "expired"
+        except asyncio.CancelledError:
+            if owner.status == "pending":
+                owner.status = "cancelled"
+            raise
+        except Exception:
+            logging.exception("Local confirmation failed")
+            owner.status = "unavailable"
+        finally:
+            temporary.prompting = False
+
+    owner.task = asyncio.create_task(ask_desktop())
+    return {"status": "pending", "request_id": request_id,
+            "expires_in_s": LOCAL_APPROVAL_SECONDS, "next_tool": "check_local_approval"}
+
+
+async def check_local_approval(ctx: Context, request_id: str) -> dict[str, object]:
+    """Check a desktop confirmation once; return a session only after approval.
+
+    A request belongs to the initiating MCP connection, client and thread (when
+    provided). A successful confirmation is consumed on the first check.
+    """
+    pending = local_approvals.get(request_id)
+    if (pending is None or pending.owner is not ctx.session or pending.client != client_id(ctx)
+            or pending.thread != thread_id(ctx) or pending.project != project):
+        raise ValueError("Confirmation request not found for this session")
+    if monotonic() >= pending.expires and pending.status in ("pending", "approved"):
+        pending.status = "expired"
+        if pending.task and not pending.task.done():
+            pending.task.cancel()
+    if pending.status != "approved":
+        return {"status": pending.status, "request_id": request_id}
+    # Consume before the first await: concurrent checks cannot duplicate a grant.
+    pending.status = "consumed"
+    if (project_only or await project_configured()
+            or await asyncio.to_thread(inventory_stamp, project) != pending.stamp):
+        return {"status": "cancelled", "message": "Project configuration changed; call list_targets"}
+    if monotonic() >= pending.expires:
+        pending.status = "expired"
+        return {"status": "expired", "request_id": request_id}
+    grant = TemporaryGrant(
+        project=str(project), client_id=pending.client, session_id="tmp:" + uuid.uuid4().hex,
+        target=pending.target, token=secrets.token_hex(32),
+    )
+    await temporary.start(grant, pending.thread, open_pool)
+    return {"status": "ready", "target": pending.target.model_dump(), "session_id": grant.session_id,
+            "expires_in_s": TEMPORARY_SECONDS, "next_tool": "ssh_exec"}
 
 
 async def open_pool() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -380,11 +546,14 @@ async def open_pool() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
 async def list_targets(
     ctx: Context, scope: TargetScope = "project"
 ) -> dict[str, object]:
-    """List project targets without connecting. Use global only when explicitly requested, and pass the same scope to ssh_exec.
+    """List persistent SSH targets without connecting.
+    Project scope is the current project's .ssh-pool/targets.toml; global scope is the MCP user's ~/.ssh-pool/shared.toml, shared across projects.
+    Project is the default; use global only when explicitly requested. Inventories do not fall back to each other.
+    If the project is unconfigured, return temporary-setup guidance rather than listing temporary sessions. Pass the same scope to ssh_exec.
 
     Args:
         ctx: MCP tool context.
-        scope: Inventory scope to list ("project" by default).
+        scope: Persistent inventory to list: current project (default) or MCP user's shared global inventory.
 
     Returns:
         Guidance when unconfigured, empty shared listing when absent, or the
@@ -483,7 +652,8 @@ async def ssh_exec(
     scope: TargetScope = "project",
 ) -> dict[str, object]:
     """Execute a non-interactive POSIX sh command using a session ID and target returned by list_targets, save_target or prepare_ssh.
-    Use the project scope by default. Shared targets require explicit scope=global; there is no fallback.
+    Project targets come from the current project's inventory; shared targets require explicit scope=global and use the MCP user's shared inventory, with no fallback.
+    Temporary targets use their returned tmp: session_id and project scope; they are not persistent and expire after 30 minutes or earlier on close/disconnect.
     Each command uses a separate shell. cwd must be a remote absolute path or start with ~/; timeout_s is 1 to 300 seconds.
     Check status, exit_code and truncation flags. Verify remote state after disconnect or unknown status before retrying.
 
@@ -579,12 +749,21 @@ if __name__ == "__main__":
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--project", type=Path)
     location.add_argument("--workspace", type=Path)
+    parser.add_argument("--approval", choices=["windows"], help="Use a Windows desktop confirmation dialog (WSL)")
+    parser.add_argument("--allow-direct-authorization", action="store_true", help="Expose direct temporary authorization without a confirmation dialog")
     args = parser.parse_args()
+    if args.approval == "windows":
+        os.environ["SSH_POOL_APPROVAL"] = "windows"
     # Resolve the working directory once; strict --project disables temporary setup.
     project = (args.project or args.workspace or Path.cwd()).resolve(strict=True)
     project_only = args.project is not None
+    direct_authorization_enabled = args.allow_direct_authorization
     # prepare_ssh is only exposed when temporary authorization is allowed.
     if not project_only:
         mcp.add_tool(prepare_ssh)
+        mcp.add_tool(request_local_approval)
+        mcp.add_tool(check_local_approval)
+        if direct_authorization_enabled:
+            mcp.add_tool(authorize_ssh_direct)
     logging.getLogger("mcp").setLevel(logging.WARNING)
     mcp.run(transport="stdio")

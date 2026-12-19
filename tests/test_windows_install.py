@@ -1,6 +1,7 @@
 """Windows-to-WSL registration planning tests."""
 
 import tempfile
+import json
 import tomllib
 import unittest
 from pathlib import Path
@@ -10,6 +11,14 @@ from install_windows import apply_plan, build_plan, wsl
 
 
 class WindowsInstallTests(unittest.TestCase):
+    def test_antigravity_uses_windows_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            changes = build_plan(project, ["antigravity"], "Ubuntu", "/src", "/project", "/env/python")
+            apply_plan(changes)
+            config = json.loads((project / ".agents/mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["mcpServers"]["ssh_pool"]["args"][-2:], ["--approval", "windows"])
+
     def test_explicit_wsl_user_is_used_for_install_and_registration(self) -> None:
         with patch("install_windows.subprocess.run") as run:
             wsl("Ubuntu", "printenv", "HOME", user="administrator")

@@ -32,7 +32,9 @@ Windows 客户端可通过 WSL 2 中的 Ubuntu 启动 MCP。Ubuntu 中需要 Pyt
 
 Windows 和 Linux 虚拟环境不能共用。Windows 安装器使用 WSL 用户目录中的独立环境，可以与 Windows 客户端共用此源码目录。若客户端本身也在 WSL 内运行，则按下方 macOS/Bash 源码安装方式使用单独的 Linux 源码目录。
 
-SSH 使用运行 MCP 的 Linux 用户的 `~/.ssh/config`、`known_hosts` 和密钥或 `SSH_AUTH_SOCK`。Windows SSH agent 和密钥不会自动出现在 WSL 中；可在 WSL 内安全地配置密钥和 agent，或自行配置经过验证的 agent 桥接。通过可信渠道核对目标主机指纹，确保 MCP 进程能访问相应 agent。临时授权需要支持 MCP 表单的客户端；macOS 对话框在 WSL 不可用。
+SSH 使用运行 MCP 的 Linux 用户的 `~/.ssh/config`、`known_hosts` 和密钥或 `SSH_AUTH_SOCK`。Windows SSH agent 和密钥不会自动出现在 WSL 中；可在 WSL 内安全地配置密钥和 agent，或自行配置经过验证的 agent 桥接。通过可信渠道核对目标主机指纹，确保 MCP 进程能访问相应 agent。默认的临时授权方式需要客户端支持 MCP 表单；macOS 对话框在 WSL 不可用。
+
+Windows 安装器为 Antigravity 注册 `--approval windows`，使用 Windows 本机确认窗口授权临时连接或保存目标；只有明确选择“是”才会授权。其他客户端默认使用 MCP 表单。WSL 必须能访问 Windows PowerShell，且需要交互式 Windows 桌面；如果窗口不可用，授权会失败。对已有 Antigravity 注册，需将 `--approval`、`windows` 加到服务启动参数末尾并重新加载客户端。
 
 如需复用已有密钥对，可将私钥安全复制到该 Linux 用户的 `~/.ssh/`，限制目录权限为 `700`、私钥权限为 `600`，并在 WSL 的 SSH 配置中指定 `IdentityFile`；不要覆盖已有密钥。私钥有口令时，应使用 WSL 的 ssh-agent 解锁，因为 MCP 使用非交互式 SSH。也可通过合适的 agent 桥接避免复制私钥。Windows 与 WSL 的 `known_hosts` 各自独立。
 
@@ -129,6 +131,16 @@ claude mcp add --scope user --transport stdio ssh_pool -- "$SRC/.venv/bin/python
 
 ## 配置 SSH 目标
 
+SSH 目标分为三种，MCP 安装为全局还是项目级与目标的保存范围是两回事：
+
+| 类型 | 含义和作用 | 使用方式 |
+| --- | --- | --- |
+| 项目配置 | 将目标持久保存在当前项目的 `.ssh-pool/targets.toml`，供该项目后续会话使用。 | 默认范围 `scope="project"`；明确要求保存时使用 `save_target`。 |
+| 共享配置 | 将目标持久保存在运行 MCP 的用户的 `~/.ssh-pool/shared.toml`，供其不同项目使用。WSL 下指 Linux 用户的家目录。 | 明确要求共享后使用 `scope="global"` 保存；查询和执行也须显式传入 `scope="global"`。 |
+| 临时配置 | 临时授权指定目标，不写入目标清单，适合只在当前会话使用。 | 项目没有清单且不是严格项目模式时，获得授权后使用返回的临时 `session_id`。授权最长 30 分钟，关闭会话或断开时可提前撤销。 |
+
+项目与共享清单不会互相自动回退；若范围或目标不明确，应先向用户确认。严格 `--project` 模式只允许项目配置，不提供共享范围或临时授权。保存或授权目标不会立即建立 SSH 连接。
+
 ### 在聊天中保存
 
 ```text
@@ -208,12 +220,18 @@ cwd = "/srv/app"
 | --- | --- |
 | `list_targets` | 查询目标并获取会话 ID |
 | `prepare_ssh` | 项目无清单时申请临时授权 |
+| `request_local_approval` | 用户明确要求重新确认后，启动本机桌面确认 |
+| `check_local_approval` | 查询桌面确认状态，并在同意后领取一次临时会话 |
 | `save_target` | 确认后保存项目或共享目标 |
 | `open_session` | 创建独立会话 |
 | `ssh_exec` | 在指定主机执行命令 |
 | `session_status`、`close_session` | 查看状态或释放会话连接 |
 
 每条命令使用独立远程 shell。需要共享变量的步骤放在同一条命令中，本地文件工具仍操作本地文件。检查执行结果的 `status`、`exit_code` 和截断标记。超时或断线时远端状态可能未知，核实后再决定是否重试。
+
+如果 MCP 确认表单取消或不可用，Agent 应停止操作；只有用户明确要求重新确认后，才可调用 `request_local_approval` 显示 Windows/WSL 或 macOS 本机确认窗口，再用 `check_local_approval` 查询结果。窗口确认本身不连接 SSH；只有明确同意且在两分钟内查询成功，才会创建临时授权。拒绝、取消、超时或窗口不可用均不会授权；不能自动重试。请求绑定发起它的 MCP 连接、客户端和客户端提供的会话标识；如果客户端不提供会话标识，同一 MCP 连接内无法额外区分聊天。当前窗口方式需要交互式桌面，不提供无头终端确认。
+
+特殊情况下可以在 MCP 服务启动参数中加入 `--allow-direct-authorization`，重启客户端后启用 `authorize_ssh_direct` 工具。该工具不显示确认窗口，直接为指定目标创建临时会话；它不会保存目标或立即连接，授权仍受现有会话范围和有效期约束。**启用后，客户端可直接调用该工具，服务端无法验证请求是否来自用户本人。** 默认不启用，严格 `--project` 模式不提供；仅在信任客户端及其运行环境时使用，不再需要时移除参数并重启。取消或拒绝后不会自动调用该工具。
 
 ## 连接池和安全
 

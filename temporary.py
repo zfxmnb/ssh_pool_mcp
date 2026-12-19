@@ -1,7 +1,10 @@
 """Short-lived SSH authorization for unconfigured workspaces."""
 
 import asyncio
+import base64
 import json
+import os
+import shutil
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -29,6 +32,77 @@ class Approval(BaseModel):
 
 class ApprovalNotGranted(Exception):
     """Explain why an MCP confirmation did not authorize an action."""
+
+
+async def windows_approval(message: str) -> bool:
+    """Ask the Windows desktop user directly; only Yes grants authorization."""
+    powershell = shutil.which("powershell.exe")
+    if not powershell:
+        raise RuntimeError("Windows confirmation unavailable: powershell.exe was not found")
+    encoded_message = base64.b64encode(message.encode("utf-8")).decode("ascii")
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        f"$m=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_message}')); "
+        "$r=[Windows.Forms.MessageBox]::Show($m,'SSH Pool MCP',"
+        "[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,"
+        "[Windows.Forms.MessageBoxDefaultButton]::Button2); "
+        "[Console]::WriteLine($r.ToString())"
+    )
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    proc = await asyncio.create_subprocess_exec(
+        powershell, "-NoProfile", "-NonInteractive",
+        "-EncodedCommand", encoded_script, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 120)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode:
+        raise RuntimeError(f"Windows confirmation failed; not authorized: {stderr.decode(errors='replace')[:300]}")
+    return stdout.decode(errors="replace").strip() == "Yes"
+
+
+async def macos_approval(message: str) -> bool:
+    """Show the native macOS confirmation dialog, defaulting to cancel."""
+    script = """
+    on run argv
+        try
+            set answer to display dialog (item 1 of argv) with title "SSH Pool MCP" buttons {"Cancel", "Allow"} default button "Cancel" giving up after 90
+            if gave up of answer then return "Expired"
+            return button returned of answer
+        on error number -128
+            return "Cancel"
+        end try
+    end run
+    """
+    proc = await asyncio.create_subprocess_exec(
+        "/usr/bin/osascript", "-e", script, message,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 95)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode:
+        raise RuntimeError(f"Local confirmation failed; not authorized: {stderr.decode(errors='replace')[:300]}")
+    if stdout.decode().strip() == "Expired":
+        raise TimeoutError("Local confirmation timed out")
+    return stdout.decode().strip() == "Allow"
+
+
+async def desktop_approval(message: str) -> bool:
+    """Ask the local desktop user without relying on the MCP client."""
+    if sys.platform == "darwin":
+        return await macos_approval(message)
+    if sys.platform == "linux" and "microsoft" in os.uname().release.lower():
+        return await windows_approval(message)
+    raise RuntimeError("Local confirmation requires macOS or Windows with WSL")
 
 
 async def confirm(ctx: Context, target: Target) -> bool:
@@ -69,6 +143,8 @@ async def ask_approval(ctx: Context, message: str) -> bool:
         TimeoutError: If the client form times out.
         RuntimeError: If osascript fails.
     """
+    if os.environ.get("SSH_POOL_APPROVAL") == "windows":
+        return await windows_approval(message)
     params = ctx.session.client_params
     cap = params.capabilities.elicitation if params else None
     # Prefer the client's MCP form when supported; fall back to macOS dialog otherwise.
@@ -86,34 +162,7 @@ async def ask_approval(ctx: Context, message: str) -> bool:
         return True
     if sys.platform != "darwin":
         raise ValueError("Authorization requires an MCP form-capable client or macOS confirmation dialog")
-    # Pass the message as an argument rather than embedding it in AppleScript.
-    script = """
-    on run argv
-        set answer to display dialog (item 1 of argv) with title "SSH Pool MCP" buttons {"Cancel", "Allow"} default button "Cancel" giving up after 90
-        if gave up of answer then return "Cancel"
-        return button returned of answer
-    end run
-    """
-    proc = await asyncio.create_subprocess_exec(
-        "/usr/bin/osascript",
-        "-e",
-        script,
-        message,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        # Wait slightly beyond the dialog's 90-second timeout for the process to exit.
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), 95)
-    finally:
-        # Kill the dialog process if it is still running after timeout/cancellation.
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-    if proc.returncode:
-        raise RuntimeError(f"Local confirmation failed; not authorized: {stderr.decode(errors='replace')[:300]}")
-    return stdout.decode().strip() == "Allow"
+    return await macos_approval(message)
 
 
 @dataclass

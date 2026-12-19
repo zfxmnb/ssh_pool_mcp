@@ -44,7 +44,9 @@ def build_plan(project: Path, selected: list[str], distro: str, source: str,
                 raise ValueError("Both opencode.json and opencode.jsonc exist")
             path = path.with_suffix(".jsonc")
         original = read(path)
-        updated = registration(path, original, "wsl.exe", args)
+        # Antigravity clients may not show MCP elicitation forms reliably.
+        client_args = [*args, "--approval", "windows"] if filename == CLIENTS["antigravity"] else args
+        updated = registration(path, original, "wsl.exe", client_args)
         if original != updated:
             changes[path] = (original, updated)
     return changes
