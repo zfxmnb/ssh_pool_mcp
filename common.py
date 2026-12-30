@@ -132,9 +132,9 @@ class Target(StrictModel):
             ValueError: If the path is relative, contains control characters
                 or exceeds the length limit.
         """
-        # Reject relative paths, control characters (including NUL/newlines) and oversized values.
+        # 允许 POSIX 绝对路径、~/ 路径和 Windows 盘符绝对路径（如 C:\work）。
         if value is not None and (
-            not value.startswith(("/", "~/"))
+            not (value.startswith(("/", "~/")) or re.match(r"^[A-Za-z]:[\\/]", value))
             or re.search(r"[\x00-\x1f]", value)
             or len(value) > 4096
         ):

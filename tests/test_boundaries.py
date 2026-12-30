@@ -1,6 +1,7 @@
 """Boundary tests for queueing, revocation, limits and cancellation cleanup."""
 
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -302,6 +303,120 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(self.pool.limits.queue_s + 0.1)
         with self.assertRaises(TimeoutError):
             await asyncio.wait_for(task, 2)
+
+    @staticmethod
+    def decode_powershell(command: str) -> str:
+        """Decode the Base64-encoded script embedded in a PowerShell command line."""
+        return base64.b64decode(command.rsplit(" ", 1)[1]).decode("utf-16le")
+
+    async def test_detect_shell_records_powershell_and_uses_ps_style(self) -> None:
+        """Shell probing records PowerShell and subsequent commands use PowerShell."""
+        conn = Connection(self.req)
+
+        async def fake(remote_command: str, timeout_s: float):
+            if "$PSVersionTable" in remote_command:
+                return (
+                    0,
+                    "SSH_POOL_SHELL:powershell\n"
+                    "SSH_POOL_SHELL_PATH:C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\n",
+                    False,
+                    "",
+                    False,
+                )
+            return 1, "", False, "not found", False
+
+        with patch.object(conn, "_client", fake):
+            await conn.detect_shell()
+        self.assertEqual(conn.shell, "powershell")
+        self.assertEqual(conn.shell_program, "powershell.exe")
+        command = conn._powershell_command("Get-Item missing", "~/app")
+        self.assertIn("powershell.exe", command)
+        self.assertIn("-EncodedCommand", command)
+        script = self.decode_powershell(command)
+        self.assertIn("$__ssh_pool_ok = $?", script)
+        self.assertIn("if (-not $__ssh_pool_ok) { exit 1 }", script)
+
+    async def test_detect_shell_records_cmd_and_builds_cmd_style(self) -> None:
+        """Shell probing records cmd with COMSPEC and builds cmd command prefixes."""
+
+        async def fake(remote_command: str, timeout_s: float):
+            if "%COMSPEC%" in remote_command:
+                return (
+                    0,
+                    "SSH_POOL_SHELL:cmd\n"
+                    "SSH_POOL_SHELL_PATH:C:\\Windows\\system32\\cmd.exe\n",
+                    False,
+                    "",
+                    False,
+                )
+            return 1, "", False, "not found", False
+
+        conn = Connection(self.req)
+        with patch.object(conn, "_client", fake):
+            await conn.detect_shell()
+        self.assertEqual(conn.shell, "cmd")
+        self.assertEqual(conn.shell_path, "C:\\Windows\\system32\\cmd.exe")
+        self.assertEqual(
+            conn._cmd_command("dir", "~/app"),
+            'cd /d "%USERPROFILE%\\app" || exit 125 & dir',
+        )
+        self.assertEqual(conn._cmd_command("dir", None), "dir")
+
+    async def test_detect_shell_continues_after_probe_timeout(self) -> None:
+        """A timed-out probe skips only that shell and tries the remaining probes."""
+
+        async def fake(remote_command: str, timeout_s: float):
+            if "SSH_POOL_SHELL:posix" in remote_command:
+                raise TimeoutError
+            if "$PSVersionTable" in remote_command:
+                return (
+                    0,
+                    "SSH_POOL_SHELL:powershell\n"
+                    "SSH_POOL_SHELL_PATH:C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\n",
+                    False,
+                    "",
+                    False,
+                )
+            return 1, "", False, "not found", False
+
+        conn = Connection(self.req)
+        with patch.object(conn, "_client", fake):
+            await conn.detect_shell()
+        self.assertEqual(conn.shell, "powershell")
+
+    async def test_detect_shell_fallback_is_unknown_and_runs_posix(self) -> None:
+        """Failed detection records unknown and execution falls back to POSIX sh."""
+
+        async def fake(remote_command: str, timeout_s: float):
+            return 1, "", False, "not found", False
+
+        conn = Connection(self.req)
+        with patch.object(conn, "_client", fake):
+            await conn.detect_shell()
+        self.assertEqual(conn.shell, "unknown")
+        self.assertIsNone(conn.shell_path)
+
+        async def capture(remote_command: str, timeout_s: float):
+            capture.remote_command = remote_command
+            return 0, "ok", False, "", False
+
+        with patch.object(conn, "_client", capture):
+            result = await conn.execute(self.req)
+        self.assertEqual(result["shell"], "unknown")
+        self.assertTrue(capture.remote_command.startswith("sh -c "))
+
+    async def test_detect_shell_rejects_posix_false_cmd_match(self) -> None:
+        """A cmd marker without a Windows drive path is ignored."""
+
+        async def fake(remote_command: str, timeout_s: float):
+            if "%COMSPEC%" in remote_command:
+                return 0, "SSH_POOL_SHELL:cmd\nSSH_POOL_SHELL_PATH:%COMSPEC%\n", False, "", False
+            return 1, "", False, "not found", False
+
+        conn = Connection(self.req)
+        with patch.object(conn, "_client", fake):
+            await conn.detect_shell()
+        self.assertEqual(conn.shell, "unknown")
 
     async def test_interrupted_ssh_client_has_unknown_result(self) -> None:
         """Signal-terminated SSH clients report unknown and discard the connection."""

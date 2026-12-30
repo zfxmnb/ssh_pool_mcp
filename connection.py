@@ -1,6 +1,7 @@
 """Manage one OpenSSH master connection and its remote command subprocesses."""
 
 import asyncio
+import base64
 import secrets
 import shlex
 import sys
@@ -118,6 +119,12 @@ class Connection:
         ]
         # Host IP used in log messages.
         self.host = target.ip
+        # Detected remote shell family: "posix", "powershell", "cmd" or "unknown".
+        self.shell = "unknown"
+        # Absolute path or executable name of the detected remote shell.
+        self.shell_path: str | None = None
+        # Executable name used to run PowerShell commands when applicable.
+        self.shell_program: str | None = None
 
     def alive(self) -> bool:
         """Return whether the SSH master remains available.
@@ -173,6 +180,161 @@ class Connection:
                     details, _ = await asyncio.shield(self.errors)
                     raise ConnectionError(f"SSH connection failed: {details.strip()}")
                 await asyncio.sleep(0.03)
+        await self.detect_shell()
+
+    def _probe_path(self, output: str) -> str | None:
+        """Extract the shell path line from a probe's stdout.
+
+        Args:
+            output: Probe stdout.
+
+        Returns:
+            Detected shell path, or None when absent.
+        """
+        for line in output.splitlines():
+            if line.startswith("SSH_POOL_SHELL_PATH:"):
+                path = line.split(":", 1)[1].strip()
+                if path:
+                    return path
+        return None
+
+    async def detect_shell(self) -> None:
+        """Detect the remote login shell used by SSHD and record it on the connection.
+
+        探测顺序为 POSIX sh、PowerShell、cmd；全部失败或超时记录为 unknown，执行时回退为 POSIX sh 行为。
+        """
+        ps_script = (
+            "if ($PSVersionTable) { "
+            "Write-Output 'SSH_POOL_SHELL:powershell'; "
+            "Write-Output ('SSH_POOL_SHELL_PATH:' + (Get-Process -Id $PID).Path) }"
+        )
+        probes = (
+            (
+                "posix",
+                "printf 'SSH_POOL_SHELL:posix\\n'; "
+                "printf 'SSH_POOL_SHELL_PATH:%s\\n' \"$SHELL\"",
+            ),
+            ("powershell", ps_script),
+            (
+                "cmd",
+                "echo SSH_POOL_SHELL:cmd& echo SSH_POOL_SHELL_PATH:%COMSPEC%",
+            ),
+        )
+        try:
+            async with asyncio.timeout(12):
+                for family, probe in probes:
+                    try:
+                        _code, out, _out_trunc, _err, _err_trunc = await self._client(probe, 5)
+                    except TimeoutError:
+                        # 单次探测超时只跳过当前 shell，继续尝试后续探测。
+                        continue
+                    if f"SSH_POOL_SHELL:{family}" not in out:
+                        continue
+                    path = self._probe_path(out)
+                    if family == "cmd" and not (path and len(path) > 1 and path[1] == ":"):
+                        # POSIX 下 %COMSPEC% 不会展开，缺少盘符路径时视为误判。
+                        continue
+                    self.shell = family
+                    self.shell_path = path
+                    if family == "powershell" and self.shell_path:
+                        # 从完整路径中取可执行文件名，供后续 PowerShell 包装命令使用。
+                        self.shell_program = self.shell_path.replace("\\", "/").rsplit("/", 1)[-1]
+                    return
+        except TimeoutError:
+            # 探测超时不阻断连接，保留 unknown 并按 POSIX sh 行为执行。
+            return
+
+    def _powershell_command(self, command: str, directory: str | None) -> str:
+        """Build a PowerShell remote command using Base64-encoded script.
+
+        Args:
+            command: User command written in PowerShell syntax.
+            directory: Optional remote working directory.
+
+        Returns:
+            Command line invoking PowerShell with an encoded script.
+        """
+        lines: list[str] = ["[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"]
+        if directory:
+            if directory.startswith("~/"):
+                rest = directory[2:]
+                if rest:
+                    target = "Join-Path $HOME '" + rest.replace("'", "''") + "'"
+                else:
+                    target = "$HOME"
+            else:
+                target = "'" + directory.replace("'", "''") + "'"
+            lines.append(f"try {{ Set-Location -LiteralPath {target} -ErrorAction Stop }} catch {{ exit 125 }}")
+        lines.append(command)
+        # 无外部命令退出码时用 $? 兜底，避免 cmdlet 或未知命令失败仍返回 0。
+        lines.append("$__ssh_pool_ok = $?")
+        lines.append("if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }")
+        lines.append("if (-not $__ssh_pool_ok) { exit 1 }")
+        encoded = base64.b64encode("\n".join(lines).encode("utf-16le")).decode("ascii")
+        program = self.shell_program or "powershell.exe"
+        return f"{program} -NoProfile -NonInteractive -EncodedCommand {encoded}"
+
+    def _cmd_command(self, command: str, directory: str | None) -> str:
+        """Build a cmd.exe remote command, optionally changing directory first.
+
+        Args:
+            command: User command written in cmd syntax.
+            directory: Optional remote working directory.
+
+        Returns:
+            Command line for cmd.exe.
+        """
+        if not directory:
+            return command
+        if directory.startswith("~/"):
+            rest = directory[2:]
+            path = f"%USERPROFILE%\\{rest}" if rest else "%USERPROFILE%"
+        else:
+            path = directory
+        # cd 失败时用 125 区分，与 POSIX/PowerShell 分支保持一致。
+        return f'cd /d "{path.replace(chr(34), chr(34) * 2)}" || exit 125 & {command}'
+
+    async def _client(
+        self, remote_command: str, timeout_s: float
+    ) -> tuple[int, str, bool, str, bool]:
+        """Run one short-lived client multiplexed through the SSH master.
+
+        Args:
+            remote_command: Exact command string passed to the remote login shell.
+            timeout_s: Maximum seconds for the whole execution.
+
+        Returns:
+            Tuple of exit code, stdout, stdout truncated flag, stderr and
+            stderr truncated flag.
+        """
+        # Prevent a direct connection when the master is unavailable.
+        async with asyncio.timeout(timeout_s):
+            # Spawn a short-lived client that must multiplex through the master socket.
+            proc = await asyncio.create_subprocess_exec(
+                *self.options,
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ProxyCommand=/usr/bin/false",
+                self.host,
+                remote_command,
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=PIPE,
+            )
+            assert proc.stdout and proc.stderr
+            stdout = asyncio.create_task(read_output(proc.stdout))
+            stderr = asyncio.create_task(read_output(proc.stderr))
+            try:
+                # Wait for exit and both stream drains together so truncation is complete.
+                code, out, err = await asyncio.gather(proc.wait(), stdout, stderr)
+            finally:
+                # Cancel pending readers and ensure the child is stopped on timeout/cancel.
+                stdout.cancel()
+                stderr.cancel()
+                await asyncio.gather(stdout, stderr, return_exceptions=True)
+                await stop(proc)
+        return code, out[0], out[1], err[0], err[1]
 
     async def close(self) -> None:
         """Stop the master and clean up its monitoring resources."""
@@ -196,52 +358,37 @@ class Connection:
             req: Validated request containing command, directory and timeout.
 
         Returns:
-            Dictionary with status, exit_code, stdout/stderr text and truncation flags.
+            Dictionary with status, exit_code, stdout/stderr text, truncation
+            flags and the detected remote shell ("unknown" falls back to POSIX sh).
         """
         directory = req.cwd or req.target.cwd
-        command = req.command
-        if directory:
-            # Expand the home directory remotely and quote the remaining path.
-            path = (
-                '"${HOME:?}"/' + shlex.quote(directory[2:])
-                if directory.startswith("~/")
-                else shlex.quote(directory)
-            )
-            # Fail with a distinct exit code (125) if changing directory fails.
-            command = f"cd {path} || exit 125\n{command}"
-        # Prevent a direct connection when the master is unavailable.
-        async with asyncio.timeout(req.timeout_s):
-            # Spawn a short-lived client that must multiplex through the master socket.
-            proc = await asyncio.create_subprocess_exec(
-                *self.options,
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ProxyCommand=/usr/bin/false",
-                self.host,
-                "sh -c " + shlex.quote(command),
-                stdin=DEVNULL,
-                stdout=PIPE,
-                stderr=PIPE,
-            )
-            assert proc.stdout and proc.stderr
-            stdout = asyncio.create_task(read_output(proc.stdout))
-            stderr = asyncio.create_task(read_output(proc.stderr))
-            try:
-                # Wait for exit and both stream drains together so truncation is complete.
-                code, out, err = await asyncio.gather(proc.wait(), stdout, stderr)
-            finally:
-                # Cancel pending readers and ensure the child is stopped on timeout/cancel.
-                stdout.cancel()
-                stderr.cancel()
-                await asyncio.gather(stdout, stderr, return_exceptions=True)
-                await stop(proc)
+        if self.shell == "powershell":
+            remote_command = self._powershell_command(req.command, directory)
+        elif self.shell == "cmd":
+            remote_command = self._cmd_command(req.command, directory)
+        else:
+            command = req.command
+            if directory:
+                # Expand the home directory remotely and quote the remaining path.
+                path = (
+                    '"${HOME:?}"/' + shlex.quote(directory[2:])
+                    if directory.startswith("~/")
+                    else shlex.quote(directory)
+                )
+                # Fail with a distinct exit code (125) if changing directory fails.
+                command = f"cd {path} || exit 125\n{command}"
+            remote_command = "sh -c " + shlex.quote(command)
+        code, out, out_trunc, err, err_trunc = await self._client(
+            remote_command, req.timeout_s
+        )
         return {
             # Signal-terminated local SSH or exit 255 means remote state is unknown.
             "status": "unknown" if code < 0 or code == 255 else "completed",
             "exit_code": code,
-            "stdout": out[0],
-            "stderr": err[0],
-            "stdout_truncated": out[1],
-            "stderr_truncated": err[1],
+            "stdout": out,
+            "stderr": err,
+            "stdout_truncated": out_trunc,
+            "stderr_truncated": err_trunc,
+            "shell": self.shell,
+            "shell_path": self.shell_path,
         }

@@ -52,7 +52,7 @@ class ReviewFixTests(unittest.IsolatedAsyncioTestCase):
             fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                with patch.object(server, 'project', project, create=True), patch('server.ask_approval', new=AsyncMock(return_value=True)):
+                with patch.object(server, 'project', project, create=True):
                     task = asyncio.create_task(server.save_target(Mock(), ip='192.0.2.1'))
                     await asyncio.sleep(0.15)
                     task.cancel()

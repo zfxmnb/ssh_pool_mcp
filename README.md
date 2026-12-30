@@ -32,9 +32,9 @@ For a new setup, run `wsl --install -d Ubuntu` in Windows PowerShell and restart
 
 Windows and Linux virtual environments cannot be shared. The Windows installer uses a separate environment in the WSL user's home and can use the Windows source checkout. For clients running inside WSL, use a separate Linux checkout and follow the Bash source installation steps below.
 
-SSH uses the MCP process's Linux user `~/.ssh/config`, `known_hosts`, keys and `SSH_AUTH_SOCK`. Windows keys and its SSH agent are not automatically available in WSL. Configure a key and agent securely inside WSL or arrange a trusted agent bridge, and verify host fingerprints through a trusted channel. The default temporary authorization method requires a client supporting MCP forms; the macOS dialog is unavailable on WSL.
+SSH uses the MCP process's Linux user `~/.ssh/config`, `known_hosts`, keys and `SSH_AUTH_SOCK`. Windows keys and its SSH agent are not automatically available in WSL. Configure a key and agent securely inside WSL or arrange a trusted agent bridge, and verify host fingerprints through a trusted channel.
 
-For Antigravity, the Windows installer adds `--approval windows` to use a Windows desktop confirmation dialog for temporary access and saving targets. Only an explicit Yes grants authorization. Other clients use MCP forms by default. This requires an interactive Windows desktop and Windows PowerShell accessible from WSL; failure to show the dialog does not grant authorization. For an existing Antigravity registration, append `--approval` and `windows` to the server arguments and reload the client.
+The current version shows no confirmation dialogs when creating temporary connections or saving targets; when the user's intent and target are explicit, temporary authorization or configuration writes happen immediately. The `--approval` argument is kept only for compatibility with existing registrations.
 
 To reuse an existing key pair, securely copy its private key into the Linux user's `~/.ssh/`, set the directory to mode `700` and the private key to mode `600`, and configure `IdentityFile` in the WSL SSH config. Do not overwrite an existing key. Load passphrase-protected keys into the WSL ssh-agent because MCP uses non-interactive SSH. A suitable agent bridge can avoid copying the private key. Windows and WSL maintain separate `known_hosts` files.
 
@@ -83,7 +83,7 @@ Use ssh_pool to connect temporarily to 192.0.2.10 as deploy and check disk usage
 Use this target only for this session and do not save it.
 ```
 
-The agent can call `list_targets`, then `prepare_ssh` when there is no project inventory. After approval, the first command opens the connection. Temporary authorization lasts up to 30 minutes. If the agent does not select the tool automatically, ask it to use `ssh_pool` explicitly.
+The agent can call `list_targets`, then `list_targets(scope="global")` when there is no project inventory, and `prepare_ssh` if no shared target matches. Temporary authorization is created immediately without a confirmation dialog, and the first command opens the connection. Temporary authorization lasts up to 30 minutes. If the agent does not select the tool automatically, ask it to use `ssh_pool` explicitly.
 
 For agent-assisted installation on macOS or with a client inside WSL, see the [installation prompts](AGENT_INSTALL.md) and [installation reference](docs/reference.md). The prompts do not currently cover the Windows client WSL bridge.
 
@@ -148,7 +148,7 @@ Save 192.0.2.10 to the current project with user deploy, port 2222,
 and remote directory /srv/app. Do not connect yet.
 ```
 
-The agent requests confirmation through `save_target` before writing `.ssh-pool/targets.toml`. Defaults are `root`, port `22` and `~/`. You can also ask it to save the current temporary target.
+The agent calls `save_target` to write `.ssh-pool/targets.toml` immediately without a confirmation dialog. Defaults are `root`, port `22` and `~/`. You can also ask it to save the current temporary target.
 
 Explicitly request a shared target to save it in `~/.ssh-pool/shared.toml`. Use `scope="global"` when listing or executing against it. Calls use the project inventory by default and do not automatically fall back to the shared inventory. Installation scope and target scope are independent.
 
@@ -219,19 +219,17 @@ Check disk space on shared target 192.0.2.11 using global scope.
 | MCP tool | Purpose |
 | --- | --- |
 | `list_targets` | List targets and obtain a session ID |
-| `prepare_ssh` | Request temporary authorization when the project has no inventory |
-| `request_local_approval` | Start a desktop confirmation after the user explicitly asks to confirm again |
-| `check_local_approval` | Check desktop confirmation status and consume an approved temporary session |
-| `save_target` | Save a project or shared target after confirmation |
+| `prepare_ssh` | Create temporary authorization immediately when the project has no inventory |
+| `save_target` | Save a project or shared target immediately |
 | `open_session` | Create an independent session |
-| `ssh_exec` | Run a command on a target |
-| `session_status`, `close_session` | Inspect or release session connections |
+| `ssh_exec` | Run a command on a target and report the detected remote shell |
+| `session_status`, `close_session` | Inspect session connections (including shell) or release idle connections |
 
 Commands run in separate remote shells. Put steps that need shared variables in one command. Local file tools continue to operate locally. Check `status`, `exit_code` and truncation flags. After a timeout or disconnect, verify remote state before retrying.
 
-If an MCP confirmation form is canceled or unavailable, the agent must stop. Only after the user explicitly requests a new confirmation may it call `request_local_approval` to display a Windows/WSL or macOS desktop dialog, then check the result using `check_local_approval`. The dialog itself does not connect to SSH; temporary authorization is created only after explicit approval and a successful check within two minutes. Denial, cancellation, timeout, or an unavailable dialog never grants access and must not trigger an automatic retry. Requests are bound to the originating MCP connection, client, and client-provided thread ID; if no thread ID is supplied, separate chats on the same MCP connection cannot be additionally distinguished. The dialog requires an interactive desktop; no headless terminal confirmation is provided.
+When the user's skill request is explicit, connections are created directly without a confirmation or rejection dialog. The agent only asks the user when the target or scope is genuinely ambiguous. `session_status` and `ssh_exec` report `shell` (`posix`, `powershell` or `cmd`) and `shell_path` for each persistent connection so subsequent commands use the matching syntax.
 
-For exceptional cases, add `--allow-direct-authorization` to the MCP server's startup arguments and restart the client to expose `authorize_ssh_direct`. It creates a temporary session for the specified target without displaying a confirmation dialog; it does not save the target or immediately connect, and existing session scope and expiry rules apply. **When enabled, the client can invoke this tool directly and the server cannot verify that the request came from the user.** It is disabled by default and unavailable in strict `--project` mode. Enable it only for trusted clients and environments, and remove the argument and restart when it is no longer needed. A cancellation or denial does not automatically invoke it.
+The optional `--allow-direct-authorization` flag is kept for compatibility; `prepare_ssh` already creates temporary sessions directly. It is unavailable in strict `--project` mode.
 
 ## Connection pool and security
 

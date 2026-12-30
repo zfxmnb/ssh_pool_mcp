@@ -44,13 +44,12 @@ class DirectAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["session_id"], grant.session_id)
         self.assertFalse((self.project / ".ssh-pool").exists())
 
-    async def test_configured_strict_and_pending_rejected(self):
+    async def test_configured_and_strict_rejected(self):
         server.direct_authorization_enabled = True
-        for mode in ("configured", "strict", "pending"):
+        for mode in ("configured", "strict"):
             with self.subTest(mode=mode):
                 self.configured.return_value = mode == "configured"
                 server.project_only = mode == "strict"
-                server.temporary.prompting = mode == "pending"
                 with self.assertRaises(ValueError):
                     await server.authorize_ssh_direct(self.ctx, "192.0.2.1")
                 self.start.assert_not_awaited()

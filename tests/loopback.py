@@ -129,23 +129,19 @@ async def run(
 
 
 async def temporary_client(root: Path, port: int) -> None:
-    """Test temporary authorization flow: approval, reuse, revocation and no files."""
+    """Test temporary authorization flow: direct authorization, reuse, revocation and no files."""
     project = root / "unconfigured"
     project.mkdir()
-    allow = False
 
-    async def approve(context: object, params: ElicitRequestParams) -> ElicitResult:
-        """Simulate the user accepting or declining the MCP elicitation form."""
-        assert IP in params.message and str(port) in params.message
-        if not allow:
-            return ElicitResult(action="decline")
-        return ElicitResult(action="accept", content={"allow": True})
+    async def unexpected(context: object, params: ElicitRequestParams) -> ElicitResult:
+        """Fail if the server asks for a confirmation dialog."""
+        raise AssertionError(f"unexpected confirmation: {params.message}")
 
     params = StdioServerParameters(
         command=sys.executable, args=[str(root / "server.py")], cwd=project
     )
     async with stdio_client(params) as streams, ClientSession(
-        *streams, elicitation_callback=approve
+        *streams, elicitation_callback=unexpected
     ) as client:
         await client.initialize()
         before = len(events)
@@ -167,12 +163,8 @@ async def temporary_client(root: Path, port: int) -> None:
         result = await client.call_tool("prepare_ssh", target, meta=meta)
         assert (
             result.structuredContent
-            and result.structuredContent["status"] == "cancelled"
-        ), result
-        allow = True
-        result = await client.call_tool("prepare_ssh", target, meta=meta)
-        assert (
-            result.structuredContent and result.structuredContent["status"] == "ready"
+            and result.structuredContent["status"] == "ready"
+            and result.structuredContent["confirmation"] == "none"
         ), result
         sid = result.structuredContent["session_id"]
         args = {"ip": IP, "session_id": sid, "command": "test_temp"}
@@ -184,7 +176,7 @@ async def temporary_client(root: Path, port: int) -> None:
             await client.call_tool("ssh_exec", {**args, "user": "other"}, meta=meta)
         ).isError
         assert len(events) == before
-        # First execution creates the connection; second reuses the master.
+        # First execution detects the shell and creates the connection; second reuses the master.
         for reused in (False, True):
             result = await client.call_tool("ssh_exec", args, meta=meta)
             assert (
@@ -196,7 +188,8 @@ async def temporary_client(root: Path, port: int) -> None:
         closed = await client.call_tool("close_session", {"session_id": sid}, meta=meta)
         assert not closed.isError, closed
         assert (await client.call_tool("ssh_exec", args, meta=meta)).isError
-        assert len(events) == before + 2
+        # One probe on connect plus one command per execution.
+        assert len(events) == before + 3
         # Temporary sessions must not create project files.
         assert not list(project.iterdir())
         inventory = project / ".ssh-pool" / "targets.toml"
@@ -205,25 +198,22 @@ async def temporary_client(root: Path, port: int) -> None:
         blocked = await client.call_tool("prepare_ssh", target, meta=meta)
         assert blocked.isError and "reloading" in str(blocked.content)
         print(
-            "PASS temporary guidance, approval, thread isolation, reuse, revocation and no files"
+            "PASS temporary guidance, direct authorization, thread isolation, reuse, revocation and no files"
         )
 
 
 async def saved_client(root: Path, port: int) -> None:
-    """Test save_target confirmation, temporary conversion, shared scope and strict mode."""
+    """Test direct save_target, temporary conversion, shared scope and strict mode."""
     a, b = root / "save-a", root / "save-b"
     a.mkdir()
     b.mkdir()
     shared = root / "home/.ssh-pool/shared.toml"
     local = a / ".ssh-pool/targets.toml"
     target = {"ip": IP, "user": "tester", "port": port, "cwd": "/tmp/demo app"}
-    allow = False
-    prompts: list[str] = []
 
-    async def approve(context: object, params: ElicitRequestParams) -> ElicitResult:
-        """Record confirmation messages and return the current allow flag."""
-        prompts.append(params.message)
-        return ElicitResult(action="accept", content={"allow": allow})
+    async def unexpected(context: object, params: ElicitRequestParams) -> ElicitResult:
+        """Fail if the server asks for a confirmation dialog."""
+        raise AssertionError(f"unexpected confirmation: {params.message}")
 
     def params(project: Path, strict: bool = False) -> StdioServerParameters:
         """Build server parameters for workspace mode or strict --project mode."""
@@ -242,18 +232,10 @@ async def saved_client(root: Path, port: int) -> None:
     before = len(events)
     meta = {"threadId": "save-chat"}
     async with stdio_client(params(a)) as streams, ClientSession(
-        *streams, elicitation_callback=approve
+        *streams, elicitation_callback=unexpected
     ) as session:
         await session.initialize()
         assert "save_target" in {t.name for t in (await session.list_tools()).tools}
-        rejected = await session.call_tool("save_target", target)
-        assert (
-            rejected.structuredContent
-            and rejected.structuredContent["status"] == "cancelled"
-        )
-        # Declining confirmation must not create any inventory.
-        assert not local.exists() and not shared.exists()
-        allow = True
         temp = await session.call_tool("prepare_ssh", target, meta=meta)
         assert temp.structuredContent
         sid = temp.structuredContent["session_id"]
@@ -266,21 +248,10 @@ async def saved_client(root: Path, port: int) -> None:
         assert (
             await session.call_tool("save_target", {**transfer, "ip": IP}, meta=meta)
         ).isError
-        assert len(prompts) == 2
-        allow = False
-        rejected = await session.call_tool("save_target", transfer, meta=meta)
-        assert (
-            rejected.structuredContent
-            and rejected.structuredContent["status"] == "cancelled"
-        )
-        assert not local.exists()
-        allow = True
         saved = await session.call_tool("save_target", transfer, meta=meta)
         assert (
             saved.structuredContent and saved.structuredContent["status"] == "saved"
         ), saved
-        # Prompt must mention the destination path and persistence semantics.
-        assert str(local) in prompts[-1] and "persistently" in prompts[-1]
         assert saved.structuredContent["scope"] == "project"
         assert (
             local.is_file() and not shared.exists() and not (a / "AGENTS.md").exists()
@@ -289,9 +260,8 @@ async def saved_client(root: Path, port: int) -> None:
         assert "token" not in local.read_text() and len(events) == before
         info = await session.call_tool("list_targets", {})
         assert info.structuredContent and info.structuredContent["targets"] == [target]
-        assert (
-            await run(session, saved.structuredContent["session_id"], "saved_target")
-        )["exit_code"] == 0
+        ran = await run(session, saved.structuredContent["session_id"], "saved_target")
+        assert ran["exit_code"] == 0 and ran["shell"] == "posix", ran
         repeat = await session.call_tool("save_target", target)
         assert (
             repeat.structuredContent
@@ -307,7 +277,7 @@ async def saved_client(root: Path, port: int) -> None:
             )
         ).isError
     async with stdio_client(params(a)) as streams, ClientSession(
-        *streams, elicitation_callback=approve
+        *streams, elicitation_callback=unexpected
     ) as session:
         await session.initialize()
         listed = await session.call_tool("list_targets", {})
@@ -319,7 +289,6 @@ async def saved_client(root: Path, port: int) -> None:
         assert (
             result.structuredContent and result.structuredContent["status"] == "saved"
         ), result
-        assert "global" in prompts[-1] and str(shared) in prompts[-1]
         assert shared.stat().st_mode & 0o777 == 0o600
     async with stdio_client(params(b)) as streams, ClientSession(*streams) as session:
         await session.initialize()
@@ -340,7 +309,8 @@ async def saved_client(root: Path, port: int) -> None:
             blocked.structuredContent
             and blocked.structuredContent["status"] == "needs_input"
         )
-        assert len(events) == before + 1
+        # One connection probe plus one command for the project target.
+        assert len(events) == before + 2
         ok = await session.call_tool("ssh_exec", {**args, "scope": "global"})
         assert ok.structuredContent and ok.structuredContent["exit_code"] == 0, ok
         shared.unlink()
@@ -357,9 +327,10 @@ async def saved_client(root: Path, port: int) -> None:
         assert (
             await session.call_tool("save_target", {**target, "scope": "global"})
         ).isError
-    assert len(events) == before + 2
+    # Project run (2 events) plus shared run on a fresh connection (2 events).
+    assert len(events) == before + 4
     print(
-        "PASS save confirmation, temporary conversion, immediate use, restart, shared targets and strict project isolation"
+        "PASS direct save, temporary conversion, immediate use, restart, shared targets and strict project isolation"
     )
 
 

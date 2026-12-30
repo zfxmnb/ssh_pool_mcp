@@ -65,6 +65,31 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pool.connections), 2)
         self.assertFalse(pool.waiting)
 
+    async def test_status_reports_detected_shell(self) -> None:
+        """Session status exposes each connection's detected remote shell."""
+        pool = HostPool(Limits(max_per_ip=1, idle_s=15, queue_s=3, max_waiting=3))
+        conn, _ = await pool.acquire(request("one"))
+        conn.shell = "powershell"
+        conn.shell_path = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        state = await pool.control(
+            SessionControl(project="/tmp/project", session_id="one", action="status")
+        )
+        self.assertEqual(state["connections"][0]["shell"], "powershell")
+        self.assertEqual(
+            state["connections"][0]["shell_path"], conn.shell_path
+        )
+
+    async def test_status_skips_dead_idle_connection(self) -> None:
+        """Dead idle connections are not reported as usable session shell info."""
+        pool = HostPool(Limits(max_per_ip=1, idle_s=15, queue_s=3, max_waiting=3))
+        conn, _ = await pool.acquire(request("one"))
+        conn.busy = False
+        state = await pool.control(
+            SessionControl(project="/tmp/project", session_id="one", action="status")
+        )
+        self.assertEqual(state["idle"], 0)
+        self.assertEqual(state["connections"], [])
+
     async def test_slow_close_does_not_hold_pool_lock_or_free_capacity(self) -> None:
         """Retiring a connection keeps capacity reserved until close completes."""
         pool = HostPool(Limits(max_per_ip=1, idle_s=15, queue_s=3, max_waiting=3))

@@ -205,6 +205,8 @@ class HostPool:
                 "reused": reused,
                 "master_pid": conn.ssh_pid,
                 "queue_ms": wait_ms,
+                "shell": conn.shell,
+                "shell_path": conn.shell_path,
             }
             try:
                 result = await conn.execute(req)
@@ -223,7 +225,7 @@ class HostPool:
                 await asyncio.shield(cleanup)
                 raise
 
-    async def control(self, req: SessionControl, close_busy: bool = False) -> dict[str, int]:
+    async def control(self, req: SessionControl, close_busy: bool = False) -> dict[str, object]:
         """Inspect or close a session; optionally retire busy connections on release.
 
         Args:
@@ -232,9 +234,10 @@ class HostPool:
 
         Returns:
             Counts of idle, busy, waiting and closed connections/requests for
-            this pool.
+            this pool, plus per-connection shell info when inspecting status.
         """
         closing = []
+        connections: list[dict[str, object]] = []
         async with self.changed:
             waiting = sum(r.scope == req.scope for r in self.waiting)
             idle = busy = 0
@@ -250,9 +253,27 @@ class HostPool:
                     closing.append(self.retire(conn))
                 elif conn.alive():
                     idle += 1
+                if req.action == "status" and (conn.busy or conn.alive()):
+                    # 会话信息携带远端 shell 类型，供 agent 选择命令风格。
+                    connections.append(
+                        {
+                            "ip": conn.key[3],
+                            "user": conn.key[4],
+                            "port": conn.key[5],
+                            "busy": conn.busy,
+                            "shell": conn.shell,
+                            "shell_path": conn.shell_path,
+                        }
+                    )
         # Wait for scheduled closures without holding the pool lock.
         await asyncio.gather(*(asyncio.shield(t) for t in closing))
-        return {"idle": idle, "busy": busy, "waiting": waiting, "closed": len(closing)}
+        return {
+            "idle": idle,
+            "busy": busy,
+            "waiting": waiting,
+            "closed": len(closing),
+            "connections": connections,
+        }
 
     async def reap(self, shutdown: bool = False) -> None:
         """Retire expired or dead idle connections, or all idle connections on shutdown.

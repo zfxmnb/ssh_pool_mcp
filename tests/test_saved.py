@@ -27,31 +27,21 @@ class SavedTargetTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
         self.enterContext(patch.object(server, "project", self.project, create=True))
 
-    async def test_explicit_project_save_defaults_without_client_writes(self) -> None:
-        """Confirmed project saves write only the inventory, not client configs."""
+    async def test_explicit_project_save_writes_without_confirmation(self) -> None:
+        """Explicit project saves write only the inventory immediately, not client configs."""
         ctx = Mock()
-        with patch("server.ask_approval", new=AsyncMock(return_value=True)) as confirm:
-            result = await server.save_target(ctx, ip=self.target.ip)
+        result = await server.save_target(ctx, ip=self.target.ip)
         self.assertEqual(result["scope"], "project")
-        assert confirm.await_args is not None
-        # The confirmation prompt must show the exact absolute inventory path.
-        self.assertIn(str(self.inventory), confirm.await_args.args[1])
+        self.assertEqual(result["status"], "saved")
         self.assertEqual(Inventory.load(self.project).targets, [self.target])
         self.assertEqual(list(self.project.iterdir()), [self.inventory.parent])
         self.assertFalse(self.shared.exists())
 
-    async def test_timeout_and_invalid_arguments_cannot_write(self) -> None:
-        """Confirmation timeout or invalid arguments never write inventory files."""
+    async def test_invalid_arguments_cannot_write(self) -> None:
+        """Invalid arguments never write inventory files."""
         ctx = Mock()
-        with patch(
-            "server.ask_approval", new=AsyncMock(side_effect=TimeoutError)
-        ) as confirm:
-            result = await server.save_target(ctx, ip=self.target.ip, scope="global")
-            self.assertEqual(result["status"], "cancelled")
-            self.assertFalse(server.temporary.prompting)
-            with self.assertRaises(ValueError):
-                await server.save_target(ctx, ip=self.target.ip, port=0)
-            confirm.assert_awaited_once()
+        with self.assertRaises(ValueError):
+            await server.save_target(ctx, ip=self.target.ip, port=0)
         self.assertFalse(self.shared.exists())
         self.assertFalse(self.inventory.exists())
 

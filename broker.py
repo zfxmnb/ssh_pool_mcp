@@ -188,13 +188,22 @@ class Broker:
             return None
         if isinstance(req, SessionControl):
             # Aggregate status/close results across every host pool.
-            totals = {"idle": 0, "busy": 0, "waiting": 0, "closed": 0}
+            totals: dict[str, object] = {
+                "idle": 0,
+                "busy": 0,
+                "waiting": 0,
+                "closed": 0,
+                "connections": [],
+            }
             results = await asyncio.gather(
                 *(host.control(req) for host in self.pools.values())
             )
             for counts in results:
-                for key, count in counts.items():
-                    totals[key] += count
+                for key, value in counts.items():
+                    if key == "connections":
+                        totals["connections"].extend(value)  # type: ignore[union-attr]
+                    else:
+                        totals[key] = int(totals[key]) + int(value)  # type: ignore[arg-type]
             return dict(totals)
         await self.verify(req)
         # Lazily create the per-IP pool using shared connection accounting.
